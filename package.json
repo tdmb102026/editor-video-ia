@@ -20,7 +20,9 @@
     "preview:web": "turbo run preview --filter=@opencut/web",
     "publish:wasm": "bun run build:wasm && npm publish rust/wasm/pkg --access public",
     "start:tools": "turbo run start --filter=@opencut/tools",
-    "test": "bun test"
+    "test": "bun test",
+    "mcp": "bun run apps/mcp/src/server.ts",
+    "test:mcp-e2e": "node apps/mcp/scripts/e2e.mjs"
   },
   "dependencies": {
     "@types/react": "^19.2.10",

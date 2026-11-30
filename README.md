@@ -1,3 +1,6 @@
+> **Editor de video IA** — esta copia de OpenCut classic incluye un servidor MCP para que Claude edite los videos por ti (texto o voz).
+> Instrucciones en español: **[INSTALAR.md](INSTALAR.md)**.
+
 # OpenCut (Legacy)
 
 This is the original OpenCut codebase. It's archived and no longer maintained.
