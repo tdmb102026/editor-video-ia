@@ -49,7 +49,7 @@ function fail(error: unknown) {
 
 async function forward(tool: string, args: Json, timeoutMs?: number) {
 	try {
-		return ok(await bridge.call(tool, args, timeoutMs));
+		return ok(await bridge.run(tool, args, timeoutMs));
 	} catch (error) {
 		return fail(error);
 	}
@@ -133,12 +133,18 @@ server.registerTool(
 		}
 		const mimeType = mimeTypeFor(fullPath);
 		if (!mimeType) return fail(`Unsupported file type: ${extname(fullPath) || fullPath}`);
-		const token = bridge.registerFile(fullPath, mimeType);
-		return forward(
-			"import_media",
-			{ token, name: basename(fullPath), mimeType, start, duration, addToTimeline },
-			10 * 60_000,
-		);
+		try {
+			return ok(
+				await bridge.importFile(fullPath, mimeType, {
+					name: basename(fullPath),
+					start,
+					duration,
+					addToTimeline,
+				}),
+			);
+		} catch (error) {
+			return fail(error);
+		}
 	},
 );
 
@@ -314,17 +320,14 @@ server.registerTool(
 		const fmt = format ?? (extname(outputPath).toLowerCase() === ".webm" ? "webm" : "mp4");
 		let fullPath = resolveUserPath(outputPath);
 		if (!extname(fullPath)) fullPath += `.${fmt}`;
-		const { token, done } = bridge.expectExport(fullPath);
 		try {
-			const result = (await bridge.call(
-				"export_video",
-				{ token, format: fmt, quality: quality ?? "high" },
-				60 * 60_000,
-			)) as Json;
-			const bytes = await done;
-			return ok({ ...result, savedTo: fullPath, sizeMB: Math.round((bytes / 1024 / 1024) * 10) / 10 });
+			const { result, bytes } = await bridge.exportTo(fullPath, { format: fmt, quality: quality ?? "high" });
+			return ok({
+				...(result as Json),
+				savedTo: fullPath,
+				sizeMB: Math.round((bytes / 1024 / 1024) * 10) / 10,
+			});
 		} catch (error) {
-			bridge.cancelExport(token, error instanceof Error ? error : new Error(String(error)));
 			return fail(error);
 		}
 	},

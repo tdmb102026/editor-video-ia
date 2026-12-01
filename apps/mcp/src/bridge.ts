@@ -37,7 +37,9 @@ export class EditorBridge {
 	private files = new Map<string, FileEntry>();
 	private exports = new Map<string, ExportEntry>();
 	private server: Server | null = null;
-	public startError: string | null = null;
+	/** True when another copy owns the port: calls are relayed to it over HTTP. */
+	public proxyMode = false;
+	private takeoverTimer: ReturnType<typeof setInterval> | null = null;
 
 	constructor(public readonly port: number) {}
 
@@ -49,7 +51,7 @@ export class EditorBridge {
 		return this.socket !== null;
 	}
 
-	start() {
+	start(): boolean {
 		try {
 			this.server = Bun.serve({
 				hostname: "127.0.0.1",
@@ -71,21 +73,94 @@ export class EditorBridge {
 				},
 			});
 			log(`bridge listening on ${this.url}`);
+			if (this.proxyMode) log("took over the port, no longer relaying");
+			this.proxyMode = false;
+			if (this.takeoverTimer) clearInterval(this.takeoverTimer);
+			this.takeoverTimer = null;
+			return true;
 		} catch (error) {
-			this.startError =
-				`Could not open port ${this.port}. Is another copy of the OpenCut MCP server already running? ` +
-				`(${error instanceof Error ? error.message : String(error)})`;
-			log(this.startError);
+			// Another copy (e.g. another Claude chat) already owns the port.
+			// Relay every call to it instead of failing.
+			if (!this.proxyMode) {
+				log(
+					`port ${this.port} in use, relaying calls to the server already running there (${
+						error instanceof Error ? error.message : String(error)
+					})`,
+				);
+			}
+			this.proxyMode = true;
+			// If the copy that owns the port goes away, take its place.
+			this.takeoverTimer ??= setInterval(() => this.start(), 5000);
+			return false;
 		}
 	}
 
 	stop() {
+		if (this.takeoverTimer) clearInterval(this.takeoverTimer);
 		this.server?.stop(true);
+	}
+
+	/** Runs a tool in the editor (directly or through the primary server). */
+	async run(tool: string, args: Record<string, unknown>, timeoutMs = 60_000): Promise<unknown> {
+		if (this.proxyMode) return this.relay("call", { tool, args, timeoutMs });
+		return this.call(tool, args, timeoutMs);
+	}
+
+	/** Imports a local file into the editor. */
+	async importFile(path: string, mimeType: string, args: Record<string, unknown>): Promise<unknown> {
+		if (this.proxyMode) return this.relay("import", { path, mimeType, args });
+		const token = this.registerFile(path, mimeType);
+		return this.call("import_media", { ...args, token, mimeType }, 10 * 60_000);
+	}
+
+	/** Exports the project and writes it to outputPath. */
+	async exportTo(outputPath: string, args: Record<string, unknown>): Promise<{ result: unknown; bytes: number }> {
+		if (this.proxyMode) {
+			return (await this.relay("export", { outputPath, args })) as { result: unknown; bytes: number };
+		}
+		const { token, done } = this.expectExport(outputPath);
+		try {
+			const result = await this.call("export_video", { ...args, token }, 60 * 60_000);
+			return { result, bytes: await done };
+		} catch (error) {
+			this.cancelExport(token, error instanceof Error ? error : new Error(String(error)));
+			throw error;
+		}
+	}
+
+	private async relay(kind: string, body: Record<string, unknown>): Promise<unknown> {
+		if (this.start()) {
+			// The previous owner of the port is gone: we are the primary now,
+			// but the editor needs a moment to reconnect to us.
+			await new Promise((resolve) => setTimeout(resolve, 2500));
+			if (kind === "call") return this.call(body.tool as string, body.args as Record<string, unknown>, body.timeoutMs as number);
+			if (kind === "import") return this.importFile(body.path as string, body.mimeType as string, body.args as Record<string, unknown>);
+			return this.exportTo(body.outputPath as string, body.args as Record<string, unknown>);
+		}
+		let response: Response;
+		try {
+			response = await fetch(`${this.url}/rpc/${kind}`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(body),
+			});
+		} catch (error) {
+			throw new Error(
+				`Port ${this.port} is busy but no OpenCut MCP server answers there. Close the program using that port. (${
+					error instanceof Error ? error.message : String(error)
+				})`,
+			);
+		}
+		const payload = (await response.json().catch(() => null)) as
+			| { ok: boolean; result?: unknown; error?: string }
+			| null;
+		if (!payload) throw new Error(`Port ${this.port} is used by another program, not the OpenCut MCP server.`);
+		if (!payload.ok) throw new Error(payload.error ?? "Unknown error");
+		return payload.result;
 	}
 
 	/** Sends a tool call to the editor and waits for its answer. */
 	call(tool: string, args: Record<string, unknown>, timeoutMs = 60_000): Promise<unknown> {
-		if (this.startError) return Promise.reject(new Error(this.startError));
 		const socket = this.socket;
 		if (!socket) {
 			return Promise.reject(
@@ -165,6 +240,24 @@ export class EditorBridge {
 
 		if (url.pathname === "/health") {
 			return Response.json({ ok: true, editorConnected: this.isConnected() }, { headers: CORS_HEADERS });
+		}
+
+		const rpcMatch = url.pathname.match(/^\/rpc\/(call|import|export)$/);
+		if (rpcMatch && req.method === "POST") {
+			// Only accept relays from local processes, never from web pages.
+			if (req.headers.get("origin")) {
+				return Response.json({ ok: false, error: "Forbidden" }, { status: 403 });
+			}
+			try {
+				const body = (await req.json()) as Record<string, any>;
+				let result: unknown;
+				if (rpcMatch[1] === "call") result = await this.call(body.tool, body.args ?? {}, body.timeoutMs);
+				else if (rpcMatch[1] === "import") result = await this.importFile(body.path, body.mimeType, body.args ?? {});
+				else result = await this.exportTo(body.outputPath, body.args ?? {});
+				return Response.json({ ok: true, result });
+			} catch (error) {
+				return Response.json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+			}
 		}
 
 		const fileMatch = url.pathname.match(/^\/files\/([\w-]+)$/);
