@@ -9,6 +9,7 @@ import { EditorCore } from "@/core";
 import { BatchCommand } from "@/commands";
 import { AddMediaAssetCommand } from "@/commands/media";
 import {
+	UpsertKeyframeCommand,
 	AddTrackCommand,
 	DeleteElementsCommand,
 	InsertElementCommand,
@@ -18,6 +19,7 @@ import {
 import { TracksSnapshotCommand } from "@/commands/timeline/tracks-snapshot";
 import { processMediaAssets } from "@/media/processing";
 import { buildElementFromMedia } from "@/timeline/element-utils";
+import { buildConstantRetime, clampRetimeRate } from "@/retime";
 import { DEFAULT_NEW_ELEMENT_DURATION } from "@/timeline/creation";
 import { buildSubtitleTextElement } from "@/subtitles/build-subtitle-text-element";
 import type { SubtitleCue, SubtitleStyleOverrides } from "@/subtitles/types";
@@ -709,11 +711,12 @@ const addToTimeline: BridgeHandler = async (args) => {
 			? editor().timeline.getTotalDuration()
 			: toTime(num(args, "start"));
 
+	const speed = asset.type === "image" ? 1 : clampRetimeRate({ rate: num(args, "speed", 1) });
 	const element = buildElementFromMedia({
 		mediaId: asset.id,
 		mediaType: asset.type,
 		name: asset.name,
-		duration: toTime(length),
+		duration: toTime(length / speed),
 		startTime,
 		buffer: asset.type === "audio" ? new AudioBuffer({ length: 1, sampleRate: 44100 }) : undefined,
 	});
@@ -725,18 +728,144 @@ const addToTimeline: BridgeHandler = async (args) => {
 			sourceDuration: fuente,
 			trimStart: inicio,
 			trimEnd: toTime(Math.max(0, total - from - length)),
-			duration: largo,
+			duration: toTime(length / speed),
+			...(speed !== 1 ? { retime: buildConstantRetime({ rate: speed }) } : {}),
 		});
+		void largo;
 	}
 	if (args.muted === true && "isSourceAudioEnabled" in element) {
 		(element as { isSourceAudioEnabled: boolean }).isSourceAudioEnabled = false;
 	}
 	const trackType = asset.type === "audio" ? "audio" : "video";
-	editor().command.execute({
-		command: new InsertElementCommand({ element, placement: { mode: "auto", trackType } }),
-	});
+	const insert = new InsertElementCommand({ element, placement: { mode: "auto", trackType } });
+	editor().command.execute({ command: insert });
 	await restoreLockedCanvas();
-	return { mediaId: asset.id, name: asset.name, from, length, start: toSeconds(startTime) };
+	const elementId = insert.getElementId();
+	if (typeof args.zoom === "string" && args.zoom !== "no" && asset.type !== "audio") {
+		await applyZoom(elementId, args.zoom, num(args, "zoomAmount", 1.2));
+	}
+	if (args.volumeDb != null && asset.type !== "image") {
+		setVolume({ elementId, volumeDb: args.volumeDb });
+	}
+	return { elementId, mediaId: asset.id, name: asset.name, from, length, speed, start: toSeconds(startTime), end: toSeconds(startTime + toTime(length / speed)) };
+};
+
+/** Zoom con keyframes de escala: "entrada" acerca despacio, "salida" aleja, "golpe" acerca de golpe al inicio. */
+async function applyZoom(elementId: string, style: string, amount: number) {
+	const { track, element } = findElement(elementId);
+	const z = Math.min(2, Math.max(1.02, amount));
+	const dur = element.duration;
+	const keys: Array<[number, number]> =
+		style === "salida"
+			? [[0, z], [dur, 1]]
+			: style === "golpe"
+				? [[0, z], [Math.min(dur, toTime(0.25)), z * 1.04], [dur, z]]
+				: [[0, 1], [dur, z]];
+	const cmds = [];
+	for (const [t, v] of keys) {
+		for (const path of ["transform.scaleX", "transform.scaleY"]) {
+			cmds.push(
+				new UpsertKeyframeCommand({
+					trackId: track.id,
+					elementId,
+					propertyPath: path,
+					time: t as MediaTime,
+					value: v,
+					interpolation: "linear",
+				}),
+			);
+		}
+	}
+	editor().command.execute({ command: new BatchCommand(cmds) });
+}
+
+const zoom: BridgeHandler = async (args) => {
+	const id = str(args, "elementId");
+	await applyZoom(id, str(args, "style", "entrada"), num(args, "amount", 1.2));
+	return { ok: true, elementId: id };
+};
+
+const setSpeed: BridgeHandler = async (args) => {
+	const { track, element } = findElement(str(args, "elementId"));
+	const rate = clampRetimeRate({ rate: num(args, "speed") });
+	editor().timeline.updateElementRetime({
+		trackId: track.id,
+		elementId: element.id,
+		retime: rate === 1 ? undefined : buildConstantRetime({ rate }),
+	});
+	return describeElement(findElement(element.id).element);
+};
+
+/** Una hoja de contacto: varias fotos del clip en una sola imagen, con el segundo de cada una, para que la IA "vea". */
+const getFrames: BridgeHandler = async (args) => {
+	const assets = editor().media.getAssets();
+	const asset = assets.find((a) => a.id === str(args, "mediaId"));
+	if (!asset) throw new Error("No existe ese archivo. Usa get_timeline.");
+	if (asset.type === "audio") throw new Error("Es audio, no tiene imagen.");
+	const n = Math.min(16, Math.max(4, Math.round(num(args, "count", 12))));
+	const url = URL.createObjectURL(asset.file);
+	try {
+		const cols = 4;
+		const rows = Math.ceil(n / cols);
+		const cw = 256;
+		let ch = 144;
+		const canvas = document.createElement("canvas");
+		const ctx = canvas.getContext("2d");
+		if (!ctx) throw new Error("Sin canvas");
+		const desde = Math.max(0, num(args, "from", 0));
+		let times: number[] = [];
+		if (asset.type === "image") {
+			const img = new Image();
+			img.src = url;
+			await img.decode();
+			ch = Math.round((cw * img.height) / img.width);
+			canvas.width = cw * 2;
+			canvas.height = ch * 2;
+			ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+		} else {
+			const video = document.createElement("video");
+			video.muted = true;
+			video.preload = "auto";
+			video.src = url;
+			await new Promise<void>((ok, bad) => {
+				video.onloadedmetadata = () => ok();
+				video.onerror = () => bad(new Error("No se pudo leer el video"));
+			});
+			const total = video.duration || asset.duration || 1;
+			const hasta = Math.min(total, args.to != null ? num(args, "to") : total);
+			const span = Math.max(0.1, hasta - desde);
+			ch = Math.round((cw * (video.videoHeight || 9)) / (video.videoWidth || 16));
+			if (ch > 300) ch = 300;
+			canvas.width = cw * cols;
+			canvas.height = ch * rows;
+			ctx.fillStyle = "#000";
+			ctx.fillRect(0, 0, canvas.width, canvas.height);
+			times = Array.from({ length: n }, (_, i) => Math.round((desde + (span * (i + 0.5)) / n) * 10) / 10);
+			for (let i = 0; i < times.length; i++) {
+				video.currentTime = times[i];
+				await new Promise<void>((ok) => {
+					const listo = () => ok();
+					video.addEventListener("seeked", listo, { once: true });
+					setTimeout(listo, 3000);
+				});
+				const x = (i % cols) * cw;
+				const y = Math.floor(i / cols) * ch;
+				const vw = video.videoWidth || cw;
+				const vh = video.videoHeight || ch;
+				const k = Math.min(cw / vw, ch / vh);
+				ctx.drawImage(video, x + (cw - vw * k) / 2, y + (ch - vh * k) / 2, vw * k, vh * k);
+				ctx.fillStyle = "rgba(0,0,0,.7)";
+				ctx.fillRect(x, y, 52, 20);
+				ctx.fillStyle = "#ffe600";
+				ctx.font = "bold 14px sans-serif";
+				ctx.fillText(`${times[i]}s`, x + 4, y + 15);
+			}
+		}
+		const image = canvas.toDataURL("image/jpeg", 0.7);
+		return { mediaId: asset.id, name: asset.name, duration: asset.duration, times, image };
+	} finally {
+		URL.revokeObjectURL(url);
+	}
 };
 
 export function createBridgeHandlers(ctx: BridgeContext): Record<string, BridgeHandler> {
@@ -744,6 +873,9 @@ export function createBridgeHandlers(ctx: BridgeContext): Record<string, BridgeH
 		get_timeline: getTimeline,
 		import_media: importMedia(ctx),
 		add_to_timeline: addToTimeline,
+		get_frames: getFrames,
+		zoom,
+		set_speed: setSpeed,
 		add_text: addText,
 		update_text: updateText,
 		auto_captions: autoCaptions,
