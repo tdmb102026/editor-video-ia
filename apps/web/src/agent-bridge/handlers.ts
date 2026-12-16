@@ -691,10 +691,59 @@ const exportVideo =
 		return { bytes: result.buffer.byteLength, format, quality };
 	};
 
+/** Pone en la línea de tiempo un tramo de un archivo que ya está en el proyecto (subido por el usuario en el editor). */
+const addToTimeline: BridgeHandler = async (args) => {
+	requireProject();
+	const assets = editor().media.getAssets();
+	const id = typeof args.mediaId === "string" ? args.mediaId : "";
+	const asset =
+		assets.find((a) => a.id === id) ??
+		(typeof args.name === "string" ? assets.find((a) => a.name === args.name) : undefined);
+	if (!asset) throw new Error(`No existe ese archivo en el proyecto. Archivos: ${assets.map((a) => `${a.id} (${a.name})`).join(", ")}`);
+
+	const total = asset.duration ?? 5;
+	const from = Math.min(Math.max(0, num(args, "from", 0)), Math.max(0, total - 0.1));
+	const length = Math.min(Math.max(0.1, num(args, "length", total - from)), total - from);
+	const startTime =
+		args.start === undefined || args.start === null
+			? editor().timeline.getTotalDuration()
+			: toTime(num(args, "start"));
+
+	const element = buildElementFromMedia({
+		mediaId: asset.id,
+		mediaType: asset.type,
+		name: asset.name,
+		duration: toTime(length),
+		startTime,
+		buffer: asset.type === "audio" ? new AudioBuffer({ length: 1, sampleRate: 44100 }) : undefined,
+	});
+	if (asset.type !== "image") {
+		const fuente = toTime(total);
+		const inicio = toTime(from);
+		const largo = toTime(length);
+		Object.assign(element, {
+			sourceDuration: fuente,
+			trimStart: inicio,
+			trimEnd: toTime(Math.max(0, total - from - length)),
+			duration: largo,
+		});
+	}
+	if (args.muted === true && "isSourceAudioEnabled" in element) {
+		(element as { isSourceAudioEnabled: boolean }).isSourceAudioEnabled = false;
+	}
+	const trackType = asset.type === "audio" ? "audio" : "video";
+	editor().command.execute({
+		command: new InsertElementCommand({ element, placement: { mode: "auto", trackType } }),
+	});
+	await restoreLockedCanvas();
+	return { mediaId: asset.id, name: asset.name, from, length, start: toSeconds(startTime) };
+};
+
 export function createBridgeHandlers(ctx: BridgeContext): Record<string, BridgeHandler> {
 	return {
 		get_timeline: getTimeline,
 		import_media: importMedia(ctx),
+		add_to_timeline: addToTimeline,
 		add_text: addText,
 		update_text: updateText,
 		auto_captions: autoCaptions,
