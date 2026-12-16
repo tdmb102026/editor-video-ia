@@ -199,16 +199,21 @@ const importMedia =
 	(ctx: BridgeContext): BridgeHandler =>
 	async (args) => {
 		const project = requireProject();
-		const token = str(args, "token");
+		const token = args.file instanceof Blob ? "" : str(args, "token");
 		const name = str(args, "name");
 		const mimeType = str(args, "mimeType");
 		const addToTimeline = args.addToTimeline !== false;
 
-		const response = await fetch(`${ctx.serverUrl}/files/${token}`);
-		if (!response.ok) {
-			throw new Error(`Could not read file from MCP server (${response.status})`);
+		// Dentro de Squadra el archivo llega directo con la llamada; con el MCP local se baja por token.
+		let blob: Blob;
+		if (args.file instanceof Blob) blob = args.file;
+		else {
+			const response = await fetch(`${ctx.serverUrl}/files/${token}`);
+			if (!response.ok) {
+				throw new Error(`Could not read file from MCP server (${response.status})`);
+			}
+			blob = await response.blob();
 		}
-		const blob = await response.blob();
 		const file = new File([blob], name, { type: mimeType });
 
 		const [asset] = await processMediaAssets({ files: [file] });
@@ -661,7 +666,6 @@ const exportVideo =
 	(ctx: BridgeContext): BridgeHandler =>
 	async (args) => {
 		requireProject();
-		const token = str(args, "token");
 		const format = str(args, "format", "mp4") as ExportFormat;
 		const quality = str(args, "quality", "high") as ExportQuality;
 		const result = await editor().project.export({
@@ -670,6 +674,12 @@ const exportVideo =
 		if (!result.success || !result.buffer) {
 			throw new Error(result.error ?? (result.cancelled ? "Export cancelled" : "Export failed"));
 		}
+		// Dentro de Squadra (sin token) el video vuelve en la respuesta, para publicarlo desde ahí.
+		if (!args.token) {
+			editor().project.clearExportState();
+			return { bytes: result.buffer.byteLength, format, quality, buffer: result.buffer };
+		}
+		const token = str(args, "token");
 		const upload = await fetch(`${ctx.serverUrl}/exports/${token}`, {
 			method: "POST",
 			body: result.buffer,

@@ -1,6 +1,6 @@
 "use client";
 
-import { useAgentBridge } from "./use-agent-bridge";
+import { isEmbedded, useAgentBridge } from "./use-agent-bridge";
 
 /** Small badge that shows whether Claude (via the MCP server) is connected. */
 export function AgentBridgeIndicator() {
@@ -14,7 +14,7 @@ export function AgentBridgeIndicator() {
 					status === "working" ? "animate-pulse bg-amber-500" : "bg-emerald-500"
 				}`}
 			/>
-			{status === "working" ? "Claude está editando…" : "Claude conectado"}
+			{status === "working" ? "La IA está editando…" : isEmbedded() ? "IA de Squadra conectada" : "Claude conectado"}
 		</div>
 	);
 }
